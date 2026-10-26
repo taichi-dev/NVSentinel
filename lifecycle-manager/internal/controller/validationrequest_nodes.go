@@ -135,7 +135,7 @@ func (r *ValidationRequestReconciler) addToSessionAndCheckEligibility(ctx contex
 		return false, false, fmt.Errorf("get node %q: %w", ns.Name, err)
 	}
 
-	if err := r.updateValidationSession(ctx, ns.Name, validationRequest.Name, resolvedTests); err != nil {
+	if err := r.updateValidationSession(ctx, ns.Name, validationRequest, resolvedTests); err != nil {
 		return true, false, fmt.Errorf("ensure session on node %q: %w", ns.Name, err)
 	}
 
@@ -162,8 +162,8 @@ func (r *ValidationRequestReconciler) addToSessionAndCheckEligibility(ctx contex
 	return true, true, nil
 }
 
-func (r *ValidationRequestReconciler) updateValidationSession(ctx context.Context, nodeName,
-	validationRequestName string, tests []string) error {
+func (r *ValidationRequestReconciler) updateValidationSession(ctx context.Context, nodeName string,
+	validationRequest *v1alpha1.ValidationRequest, tests []string) error {
 	return r.patchNodeWithRetry(ctx, nodeName, func(node *corev1.Node) (bool, error) {
 		entries, err := annotationutil.ParseValidationSession(node.Annotations[annotationutil.ValidationSessionKey])
 		if err != nil {
@@ -171,12 +171,16 @@ func (r *ValidationRequestReconciler) updateValidationSession(ctx context.Contex
 		}
 
 		for _, e := range entries {
-			if e.Name == validationRequestName {
+			if e.Name == validationRequest.Name {
 				return false, nil
 			}
 		}
 
-		entries = append(entries, annotationutil.ValidationSessionEntry{Name: validationRequestName, Tests: tests})
+		allowed := requestAllowsCordonRelease(validationRequest)
+		entries = append(entries, annotationutil.ValidationSessionEntry{
+			Name: validationRequest.Name, Tests: tests,
+			CordonReleaseAllowed: &allowed,
+		})
 
 		if node.Annotations == nil {
 			node.Annotations = make(map[string]string)
@@ -221,7 +225,16 @@ func (r *ValidationRequestReconciler) releaseNodesFromSuccessfulRequest(ctx cont
 				return false, nil
 			}
 
-			return releaseNodeFromSession(node, validationRequest.Name, supersedeTests, r.Config.Validation.Spec.SchedulingGate)
+			gate := r.schedulingGateForRelease(validationRequest, node)
+
+			changed, err := releaseNodeFromSession(node, validationRequest.Name, supersedeTests, gate)
+			if err == nil && gate != r.Config.Validation.Spec.SchedulingGate &&
+				len(node.Annotations[annotationutil.ValidationSessionKey]) == 0 {
+				slog.InfoContext(ctx, "Validation released the node but kept a cordon that NVSentinel did not apply",
+					"validationRequest", validationRequest.Name, "node", node.Name)
+			}
+
+			return changed, err
 		})
 		if err != nil {
 			return nil, fmt.Errorf("release node %q from successful request: %w", ns.Name, err)
@@ -273,7 +286,7 @@ func (r *ValidationRequestReconciler) releaseNodesFromDeletedRequest(ctx context
 		retainedCriterion := ""
 
 		err := r.patchNodeWithRetry(ctx, ns.Name, func(node *corev1.Node) (bool, error) {
-			schedulingGate, criterion, err := r.schedulingGateForDeletion(ctx, node, validationRequest.Name)
+			schedulingGate, criterion, err := r.schedulingGateForDeletion(ctx, node, validationRequest)
 			if err != nil {
 				return false, err
 			}
@@ -303,7 +316,7 @@ func (r *ValidationRequestReconciler) releaseNodesFromDeletedRequest(ctx context
 // carries, is treated as failed so the deletion completes with the gate retained instead of waiting for the Node to
 // change.
 func (r *ValidationRequestReconciler) schedulingGateForDeletion(ctx context.Context, node *corev1.Node,
-	validationRequestName string) (*v1alpha1.SchedulingGateConfig, string, error) {
+	validationRequest *v1alpha1.ValidationRequest) (*v1alpha1.SchedulingGateConfig, string, error) {
 	criterion, err := evaluateCriteria(ctx, r.Client, node, r.Config.Validation.Spec.ReadinessCriteria,
 		r.ReadinessPrograms, r.ResourceSliceWatch.Enabled)
 	if err != nil {
@@ -312,7 +325,7 @@ func (r *ValidationRequestReconciler) schedulingGateForDeletion(ctx context.Cont
 		}
 
 		slog.WarnContext(ctx, "Readiness criterion could not be evaluated while deleting a validation request; "+
-			"treating it as failed", "validationRequest", validationRequestName, "node", node.Name,
+			"treating it as failed", "validationRequest", validationRequest.Name, "node", node.Name,
 			"criterion", criterion, "error", err)
 	}
 
@@ -320,7 +333,48 @@ func (r *ValidationRequestReconciler) schedulingGateForDeletion(ctx context.Cont
 		return nil, criterion, nil
 	}
 
-	return r.Config.Validation.Spec.SchedulingGate, "", nil
+	return r.schedulingGateForRelease(validationRequest, node), "", nil
+}
+
+const annotationCordonPreExisting = "nvsentinel.nvidia.com/cordon-pre-existing"
+
+// Requests without a recorded cordon decision retain their configured release behavior.
+func requestAllowsCordonRelease(request *v1alpha1.ValidationRequest) bool {
+	preExisting, recorded := request.Annotations[annotationCordonPreExisting]
+
+	return !recorded || preExisting == "false"
+}
+
+// schedulingGateForRelease preserves a pre-existing cordon unless another request in this session authorizes
+// its release. Taints still follow the configured policy.
+func (r *ValidationRequestReconciler) schedulingGateForRelease(validationRequest *v1alpha1.ValidationRequest,
+	node *corev1.Node) *v1alpha1.SchedulingGateConfig {
+	gate := r.Config.Validation.Spec.SchedulingGate
+	if gate == nil || !gate.Cordon.Remove || !node.Spec.Unschedulable ||
+		requestAllowsCordonRelease(validationRequest) || sessionAllowsCordonRelease(node) {
+		return gate
+	}
+
+	keepCordon := *gate
+	keepCordon.Cordon.Remove = false
+
+	return &keepCordon
+}
+
+func sessionAllowsCordonRelease(node *corev1.Node) bool {
+	entries, err := annotationutil.ParseValidationSession(node.Annotations[annotationutil.ValidationSessionKey])
+	if err != nil {
+		// releaseNodeFromSession reports this error before it changes the node.
+		return false
+	}
+
+	return entriesAllowCordonRelease(entries)
+}
+
+func entriesAllowCordonRelease(entries []annotationutil.ValidationSessionEntry) bool {
+	return slices.ContainsFunc(entries, func(entry annotationutil.ValidationSessionEntry) bool {
+		return entry.CordonReleaseAllowed == nil || *entry.CordonReleaseAllowed
+	})
 }
 
 func releaseNodeFromSession(node *corev1.Node, validationRequestName string, supersedeTests []string,
@@ -508,6 +562,14 @@ func removeSessionEntry(entries []annotationutil.ValidationSessionEntry, validat
 		}
 
 		remaining = append(remaining, e)
+	}
+
+	if len(remaining) != len(entries) && entriesAllowCordonRelease(entries) {
+		// Keep authorization until every request has finished, independently of the current gate configuration.
+		allowed := true
+		for i := range remaining {
+			remaining[i].CordonReleaseAllowed = &allowed
+		}
 	}
 
 	return remaining, len(entries) > 0 && len(remaining) == 0

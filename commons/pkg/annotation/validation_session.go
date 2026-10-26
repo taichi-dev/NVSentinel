@@ -29,6 +29,9 @@ type ValidationSessionEntry struct {
 	Name   string   `json:"name"`
 	Tests  []string `json:"tests,omitempty"`
 	Failed bool     `json:"failed,omitempty"`
+	// CordonReleaseAllowed records whether the request may release the node's cordon. A missing
+	// value keeps the release policy of sessions written by older controllers.
+	CordonReleaseAllowed *bool `json:"cordonReleaseAllowed,omitempty"`
 }
 
 // ParseValidationSession decodes the value of the validation session annotation. An empty value

@@ -653,7 +653,9 @@ var _ = Describe("Validation release readiness check", func() {
 		Expect(node.Annotations).NotTo(HaveKey(annotationActiveValidationRequest))
 		entries, err := annotationutil.ParseValidationSession(node.Annotations[annotationutil.ValidationSessionKey])
 		Expect(err).NotTo(HaveOccurred())
-		Expect(entries).To(ConsistOf(annotationutil.ValidationSessionEntry{Name: pending.Name, Tests: []string{"basic"}}))
+		Expect(entries).To(HaveLen(1))
+		Expect(entries[0].Name).To(Equal(pending.Name))
+		Expect(entries[0].Tests).To(Equal([]string{"basic"}))
 	})
 
 	It("completes the deletion and retains the gate when a readiness criterion cannot be evaluated", func() {
