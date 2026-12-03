@@ -62,6 +62,7 @@ func (p *NodePatcher) PatchGuarded(ctx context.Context, nodes typedcorev1.NodeIn
 	if guard == nil {
 		return p.patch(ctx, nodes, nodeName, nil, mutate, true)
 	}
+
 	return p.patch(ctx, nodes, nodeName, nil, func(node *v1.Node) error {
 		if err := guard(node); err != nil {
 			return err

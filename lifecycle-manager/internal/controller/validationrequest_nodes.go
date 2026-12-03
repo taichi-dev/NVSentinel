@@ -231,10 +231,8 @@ func (r *ValidationRequestReconciler) releaseNodesFromSuccessfulRequest(ctx cont
 			gate := r.schedulingGateForRelease(validationRequest, node)
 
 			changed, err := releaseNodeFromSession(node, validationRequest.Name, supersedeTests, gate)
-			if err == nil && gate != r.Config.Validation.Spec.SchedulingGate &&
-				len(node.Annotations[annotationutil.ValidationSessionKey]) == 0 {
-				slog.InfoContext(ctx, "Validation released the node but kept a cordon that NVSentinel did not apply",
-					"validationRequest", validationRequest.Name, "node", node.Name)
+			if err == nil {
+				r.logRetainedCordon(ctx, validationRequest, node, gate)
 			}
 
 			return changed, err
@@ -249,6 +247,16 @@ func (r *ValidationRequestReconciler) releaseNodesFromSuccessfulRequest(ctx cont
 	}
 
 	return nil, nil
+}
+
+// logRetainedCordon records that a released node kept a cordon that NVSentinel did not apply.
+func (r *ValidationRequestReconciler) logRetainedCordon(ctx context.Context,
+	validationRequest *v1alpha1.ValidationRequest, node *corev1.Node, gate *v1alpha1.SchedulingGateConfig) {
+	if gate != r.Config.Validation.Spec.SchedulingGate &&
+		len(node.Annotations[annotationutil.ValidationSessionKey]) == 0 {
+		slog.InfoContext(ctx, "Validation released the node but kept a cordon that NVSentinel did not apply",
+			"validationRequest", validationRequest.Name, "node", node.Name)
+	}
 }
 
 // checkNodesReadyForRelease evaluates the readiness criteria against the live Node of every node of the request and

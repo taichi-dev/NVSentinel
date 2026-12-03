@@ -213,7 +213,7 @@ func validateAndSetDefaults(config *TomlConfig, md toml.MetaData) (*TomlConfig, 
 		return nil, fmt.Errorf("validate pod drain policies: %w", err)
 	}
 
-	if err := validateCustomDrainConfig(config); err != nil {
+	if err := errors.Join(validateCustomDrainConfig(config), validatePodTerminationPolicy(config)); err != nil {
 		return nil, err
 	}
 
@@ -226,10 +226,6 @@ func validateAndSetDefaults(config *TomlConfig, md toml.MetaData) (*TomlConfig, 
 	}
 
 	if err := setTimeoutDefaults(config); err != nil {
-		return nil, err
-	}
-
-	if err := validatePodTerminationPolicy(config); err != nil {
 		return nil, err
 	}
 
