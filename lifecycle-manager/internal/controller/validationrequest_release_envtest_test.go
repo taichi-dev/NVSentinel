@@ -656,6 +656,7 @@ var _ = Describe("Validation release readiness check", func() {
 		Expect(entries).To(HaveLen(1))
 		Expect(entries[0].Name).To(Equal(pending.Name))
 		Expect(entries[0].Tests).To(Equal([]string{"basic"}))
+		Expect(entries[0].CordonReleaseAllowed).To(HaveValue(BeTrue()))
 	})
 
 	It("completes the deletion and retains the gate when a readiness criterion cannot be evaluated", func() {
