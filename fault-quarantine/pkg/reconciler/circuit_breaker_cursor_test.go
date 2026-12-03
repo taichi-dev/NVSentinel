@@ -80,6 +80,10 @@ func (s *coldStartCallbackWatcherStub) SetColdStartCallback(callback func(contex
 func (s *coldStartCallbackWatcherStub) ProcessStoredEvent(
 	ctx context.Context, event model.HealthEventWithStatus, documentID string,
 ) (coldstart.ProcessResult, error) {
+	if s.process == nil {
+		return s.EventWatcherInterface.ProcessStoredEvent(ctx, event, documentID)
+	}
+
 	return s.process(ctx, event, documentID)
 }
 

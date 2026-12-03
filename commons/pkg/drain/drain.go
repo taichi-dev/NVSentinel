@@ -78,12 +78,12 @@ func IsNodeDrained(ctx context.Context, healthEventStore datastore.HealthEventSt
 
 func didDrainCompleteForEvent(ctx context.Context, healthEventStore datastore.HealthEventStore, nodeName,
 	eventID string, currentPartialEntity *protos.Entity, partialDrainEnabled bool) (bool, error) {
-	status, healthEvent, err := getHealthEventFromId(ctx, healthEventStore, nodeName, eventID)
+	status, healthEvent, err := GetHealthEventByID(ctx, healthEventStore, nodeName, eventID)
 	if err != nil {
 		return false, fmt.Errorf("looking up health event %s for node %s: %w", eventID, nodeName, err)
 	}
 
-	entity, err := earlierDrainScope(status, healthEvent, partialDrainEnabled)
+	entity, err := EarlierDrainScope(status, healthEvent, partialDrainEnabled)
 	if err != nil {
 		return false, fmt.Errorf("evaluating partial drain entity for health event %s on node %s: %w",
 			eventID, nodeName, err)
@@ -105,12 +105,12 @@ var preUpgradeEntityTypes = model.PartialRemediationEntityTypes{
 	model.GPUUUIDEntityType: {ScopedActions: []string{protos.RecommendedAction_COMPONENT_RESET.String()}},
 }
 
-// earlierDrainScope returns the entity an earlier drain covered, or nil for a drain of the full node.
+// EarlierDrainScope returns the entity an earlier drain covered, or nil for a drain of the full node.
 // node-drainer records the scope on each event before it drains, so a later change to partialDrainEnabled or
 // to partialRemediationEntityTypes does not rewrite it. An event without a record was drained by a version
 // that did not record the scope and gave partial drains only to COMPONENT_RESET on GPU_UUID, so its scope is
 // derived from preUpgradeEntityTypes.
-func earlierDrainScope(status *datastore.HealthEventWithStatus, healthEvent *protos.HealthEvent,
+func EarlierDrainScope(status *datastore.HealthEventWithStatus, healthEvent *protos.HealthEvent,
 	partialDrainEnabled bool) (*protos.Entity, error) {
 	if decision := status.HealthEventStatus.DrainDecision; decision != nil {
 		return scopeEntity(decision.Scope), nil
@@ -129,7 +129,8 @@ func scopeEntity(scope *datastore.Entity) *protos.Entity {
 	return &protos.Entity{EntityType: scope.EntityType, EntityValue: scope.EntityValue}
 }
 
-func getHealthEventFromId(ctx context.Context, healthEventStore datastore.HealthEventStore, nodeName,
+// GetHealthEventByID resolves a stored event and its drain status across datastore backends.
+func GetHealthEventByID(ctx context.Context, healthEventStore datastore.HealthEventStore, nodeName,
 	id string) (*datastore.HealthEventWithStatus, *protos.HealthEvent, error) {
 	q := query.New().Build(query.Eq("_id", id))
 

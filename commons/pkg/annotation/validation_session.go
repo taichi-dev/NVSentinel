@@ -29,6 +29,8 @@ type ValidationSessionEntry struct {
 	Name   string   `json:"name"`
 	Tests  []string `json:"tests,omitempty"`
 	Failed bool     `json:"failed,omitempty"`
+	// BootID is the boot a post-repair request is bound to. Empty for requests that are not boot-bound.
+	BootID string `json:"bootID,omitempty"`
 	// CordonReleaseAllowed records whether the request may release the node's cordon. A missing
 	// value keeps the release policy of sessions written by older controllers.
 	CordonReleaseAllowed *bool `json:"cordonReleaseAllowed,omitempty"`

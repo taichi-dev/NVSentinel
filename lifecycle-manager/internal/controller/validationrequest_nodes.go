@@ -139,6 +139,10 @@ func (r *ValidationRequestReconciler) addToSessionAndCheckEligibility(ctx contex
 		return true, false, fmt.Errorf("ensure session on node %q: %w", ns.Name, err)
 	}
 
+	if !validationBootMatches(validationRequest, &node) {
+		return true, false, nil
+	}
+
 	activeValidationRequest := node.Annotations[annotationActiveValidationRequest]
 	if len(activeValidationRequest) != 0 && activeValidationRequest != validationRequest.Name {
 		slog.InfoContext(ctx, "Node claimed by another validation request, waiting", "node", ns.Name,
@@ -179,7 +183,7 @@ func (r *ValidationRequestReconciler) updateValidationSession(ctx context.Contex
 		allowed := requestAllowsCordonRelease(validationRequest)
 		entries = append(entries, annotationutil.ValidationSessionEntry{
 			Name: validationRequest.Name, Tests: tests,
-			CordonReleaseAllowed: &allowed,
+			BootID: validationRequest.Annotations[annotationutil.ValidationBootID], CordonReleaseAllowed: &allowed,
 		})
 
 		if node.Annotations == nil {
@@ -213,8 +217,7 @@ func (r *ValidationRequestReconciler) releaseNodesFromSuccessfulRequest(ctx cont
 		var violation *readinessViolation
 
 		err := r.patchNodeWithRetry(ctx, ns.Name, func(node *corev1.Node) (bool, error) {
-			criterion, err := evaluateCriteria(ctx, r.Client, node, r.Config.Validation.Spec.ReadinessCriteria,
-				r.ReadinessPrograms, r.ResourceSliceWatch.Enabled)
+			criterion, err := r.failedReleaseCriterion(ctx, node, validationRequest)
 			if err != nil {
 				return false, fmt.Errorf("check readiness of node %q: %w", node.Name, err)
 			}
@@ -264,8 +267,7 @@ func (r *ValidationRequestReconciler) checkNodesReadyForRelease(ctx context.Cont
 			return nil, fmt.Errorf("get node %q before validation release: %w", ns.Name, err)
 		}
 
-		criterion, err := evaluateCriteria(ctx, r.Client, &node, r.Config.Validation.Spec.ReadinessCriteria,
-			r.ReadinessPrograms, r.ResourceSliceWatch.Enabled)
+		criterion, err := r.failedReleaseCriterion(ctx, &node, validationRequest)
 		if err != nil {
 			return nil, fmt.Errorf("check readiness of node %q: %w", ns.Name, err)
 		}
@@ -278,6 +280,57 @@ func (r *ValidationRequestReconciler) checkNodesReadyForRelease(ctx context.Cont
 	return violations, nil
 }
 
+func validationBootMatches(request *v1alpha1.ValidationRequest, node *corev1.Node) bool {
+	boot, bound := request.Annotations[annotationutil.ValidationBootID]
+	return !bound || (boot != "" && boot == node.Status.NodeInfo.BootID && annotationutil.HasNodeOwner(request, node))
+}
+
+func (r *ValidationRequestReconciler) failedReleaseCriterion(ctx context.Context, node *corev1.Node,
+	request *v1alpha1.ValidationRequest) (string, error) {
+	entries, err := annotationutil.ParseValidationSession(node.Annotations[annotationutil.ValidationSessionKey])
+	if err != nil {
+		return "", err
+	}
+
+	for _, entry := range entries {
+		if entry.Name == request.Name && entry.BootID != "" &&
+			entry.BootID != request.Annotations[annotationutil.ValidationBootID] {
+			return "validated-boot", nil
+		}
+	}
+
+	if !validationBootMatches(request, node) {
+		return "validated-boot", nil
+	}
+
+	if _, bound := request.Annotations[annotationutil.ValidationBootID]; bound {
+		if !annotationutil.IsEmptyValue(node.Annotations[annotationutil.QuarantineHealthEvent]) {
+			return "active-quarantine", nil
+		}
+
+		if !requiredTestsPassed(request, node.Name) {
+			return "required-test-passed", nil
+		}
+	}
+
+	return evaluateCriteria(ctx, r.Client, node, r.Config.Validation.Spec.ReadinessCriteria,
+		r.ReadinessPrograms, r.ResourceSliceWatch.Enabled)
+}
+
+func requiredTestsPassed(request *v1alpha1.ValidationRequest, nodeName string) bool {
+	for _, test := range request.Spec.Tests {
+		passed := slices.ContainsFunc(request.Status.TestGroups, func(group v1alpha1.TestGroupStatus) bool {
+			return group.Phase == v1alpha1.PhaseSucceeded && slices.Contains(group.Nodes, nodeName) &&
+				slices.Contains(group.Tests, test)
+		})
+		if !passed {
+			return false
+		}
+	}
+
+	return len(request.Spec.Tests) > 0
+}
+
 // releaseNodesFromDeletedRequest removes the deleted request from the session of every node. A node whose session
 // becomes empty is released only when it satisfies the readiness criteria; otherwise its scheduling gate is retained.
 func (r *ValidationRequestReconciler) releaseNodesFromDeletedRequest(ctx context.Context,
@@ -286,6 +339,14 @@ func (r *ValidationRequestReconciler) releaseNodesFromDeletedRequest(ctx context
 		retainedCriterion := ""
 
 		err := r.patchNodeWithRetry(ctx, ns.Name, func(node *corev1.Node) (bool, error) {
+			// Retain a failed entry so deleting a second, unrelated request cannot release the gate.
+			_, quarantine := validationRequest.Annotations[annotationCordonPreExisting]
+
+			_, bound := validationRequest.Annotations[annotationutil.ValidationBootID]
+			if quarantine || bound {
+				return markNodeSessionEntryFailed(node, validationRequest.Name)
+			}
+
 			schedulingGate, criterion, err := r.schedulingGateForDeletion(ctx, node, validationRequest)
 			if err != nil {
 				return false, err
@@ -336,7 +397,7 @@ func (r *ValidationRequestReconciler) schedulingGateForDeletion(ctx context.Cont
 	return r.schedulingGateForRelease(validationRequest, node), "", nil
 }
 
-const annotationCordonPreExisting = "nvsentinel.nvidia.com/cordon-pre-existing"
+const annotationCordonPreExisting = annotationutil.CordonPreExisting
 
 // Requests without a recorded cordon decision retain their configured release behavior.
 func requestAllowsCordonRelease(request *v1alpha1.ValidationRequest) bool {
@@ -409,11 +470,26 @@ func releaseNodeFromSession(node *corev1.Node, validationRequestName string, sup
 		changed = true
 	}
 
+	if pending := node.Annotations[annotationutil.QuarantineValidationRequest]; pending != "" {
+		if !completesHandoff(pending, validationRequestName, entries) {
+			return changed, nil
+		}
+
+		delete(node.Annotations, annotationutil.QuarantineValidationRequest)
+
+		changed = true
+	}
+
 	if sessionBecameEmpty && applySchedulingGateRelease(node, schedulingGate) {
 		changed = true
 	}
 
 	return changed, nil
+}
+
+// Another request can finish before the boot-bound request registers its session entry.
+func completesHandoff(pending, name string, entries []annotationutil.ValidationSessionEntry) bool {
+	return pending == name && requestBootBound(entries, name)
 }
 
 func markNodeSessionEntryFailed(node *corev1.Node, validationRequestName string) (bool, error) {
@@ -550,14 +626,25 @@ func (r *ValidationRequestReconciler) patchNodeWithRetry(ctx context.Context, no
 	})
 }
 
+func requestBootBound(entries []annotationutil.ValidationSessionEntry, name string) bool {
+	return slices.ContainsFunc(entries, func(e annotationutil.ValidationSessionEntry) bool {
+		return e.Name == name && e.BootID != ""
+	})
+}
+
+func supersededBy(e annotationutil.ValidationSessionEntry, tests []string, bootBound bool) bool {
+	return tests != nil && e.Failed && (e.BootID == "" || bootBound) && sameTests(e.Tests, tests)
+}
+
 func removeSessionEntry(entries []annotationutil.ValidationSessionEntry, validationRequestName string,
 	supersedeTests []string) (remaining []annotationutil.ValidationSessionEntry, sessionBecameEmpty bool) {
+	bootBound := requestBootBound(entries, validationRequestName)
 	for _, e := range entries {
 		if e.Name == validationRequestName {
 			continue
 		}
 
-		if supersedeTests != nil && e.Failed && sameTests(e.Tests, supersedeTests) {
+		if supersededBy(e, supersedeTests, bootBound) {
 			continue
 		}
 
