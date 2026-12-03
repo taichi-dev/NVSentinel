@@ -121,14 +121,11 @@ func (k *Keys) addOperational(cfg config.TomlConfig, operational Operational) {
 	k.inner.AddLabel(statemanager.NVSentinelStateLabelKey)
 
 	if cfg.GPUHealthRecheck.Enabled {
-		selector, err := labels.Parse(cfg.GPUHealthRecheck.NodeSelector)
-		if err != nil {
-			// Requester initialization reports the invalid selector.
-			k.pruneLabels = false
-		} else {
+		// An invalid selector retains nothing here: requester initialization rejects it at startup.
+		if selector, err := labels.Parse(cfg.GPUHealthRecheck.NodeSelector); err == nil {
 			requirements, _ := selector.Requirements()
 			for _, requirement := range requirements {
-				k.labels[requirement.Key()] = struct{}{}
+				k.inner.AddLabel(requirement.Key())
 			}
 		}
 	}
