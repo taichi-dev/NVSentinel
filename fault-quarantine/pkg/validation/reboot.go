@@ -219,8 +219,11 @@ func (c *ValidationClient) verifyEvictedInitiator(ctx context.Context, node, id 
 		return query.Or(query.In("healtheventstatus.nodequarantined", values),
 			query.In("healtheventstatus.nodeQuarantined", values))
 	}
-	// Reject a later session boundary (including ambiguous timestamps) or an admitted fault after this repair.
-	boundary := query.And(query.Gte("createdAt", record.CreatedAt), query.Ne("_id", id),
+	// Reject a later session boundary or an admitted fault after this repair. A burst stores the fault that opened
+	// the session in the initiator's millisecond, so document IDs order events that share a timestamp.
+	later := query.Or(query.Gt("createdAt", record.CreatedAt),
+		query.And(query.Eq("createdAt", record.CreatedAt), query.Gt("_id", id)))
+	boundary := query.And(later,
 		statuses(string(model.Quarantined), string(model.UnQuarantined), string(model.Cancelled)))
 	laterFault := query.And(query.Gt("createdAt", restart.CreatedAt),
 		query.Or(query.Eq("healthevent.ishealthy", false), query.Eq("healthevent.ishealthy", nil)),
