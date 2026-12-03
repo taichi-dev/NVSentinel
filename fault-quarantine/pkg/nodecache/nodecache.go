@@ -34,6 +34,7 @@ import (
 	"slices"
 
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	toolscache "k8s.io/client-go/tools/cache"
 
 	cordonlabels "github.com/nvidia/nvsentinel/commons/pkg/labels"
@@ -118,6 +119,16 @@ func (k *Keys) addOperational(cfg config.TomlConfig, operational Operational) {
 	}
 
 	k.inner.AddLabel(statemanager.NVSentinelStateLabelKey)
+
+	if cfg.GPUHealthRecheck.Enabled {
+		// An invalid selector retains nothing here: requester initialization rejects it at startup.
+		if selector, err := labels.Parse(cfg.GPUHealthRecheck.NodeSelector); err == nil {
+			requirements, _ := selector.Requirements()
+			for _, requirement := range requirements {
+				k.inner.AddLabel(requirement.Key())
+			}
+		}
+	}
 
 	if operational.GPUNodeLabelKey != "" {
 		k.inner.AddLabel(operational.GPUNodeLabelKey)

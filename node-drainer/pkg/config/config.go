@@ -74,6 +74,7 @@ type TomlConfig struct {
 	// NotReadyTimeoutMinutes is the time after which a pod in NotReady state is considered stuck
 	NotReadyTimeoutMinutes int               `toml:"notReadyTimeoutMinutes"`
 	DrainGPUPods           bool              `toml:"drainGPUPods"`
+	RequirePodTermination  bool              `toml:"requirePodTermination"`
 	UserNamespaces         []UserNamespace   `toml:"userNamespaces"`
 	PodDrainPolicies       []PodDrainPolicy  `toml:"podDrainPolicies"`
 	CustomDrain            CustomDrainConfig `toml:"customDrain"`
@@ -212,7 +213,7 @@ func validateAndSetDefaults(config *TomlConfig, md toml.MetaData) (*TomlConfig, 
 		return nil, fmt.Errorf("validate pod drain policies: %w", err)
 	}
 
-	if err := validateCustomDrainConfig(config); err != nil {
+	if err := errors.Join(validateCustomDrainConfig(config), validatePodTerminationPolicy(config)); err != nil {
 		return nil, err
 	}
 
@@ -263,6 +264,27 @@ func setTimeoutDefaults(config *TomlConfig) error {
 
 	if config.NotReadyTimeoutMinutes <= 0 {
 		return fmt.Errorf("notReadyTimeoutMinutes must be a positive integer")
+	}
+
+	return nil
+}
+
+// validatePodTerminationPolicy rejects policies that remove pods before termination is observed.
+func validatePodTerminationPolicy(config *TomlConfig) error {
+	if !config.RequirePodTermination {
+		return nil
+	}
+
+	for _, ns := range config.UserNamespaces {
+		if ns.Mode == ModeDeleteAfterTimeout {
+			return fmt.Errorf("requirePodTermination is incompatible with DeleteAfterTimeout in namespace %q", ns.Name)
+		}
+	}
+
+	for _, policy := range config.PodDrainPolicies {
+		if policy.Mode == ModeDeleteAfterTimeout {
+			return fmt.Errorf("requirePodTermination is incompatible with DeleteAfterTimeout in policy %q", policy.Name)
+		}
 	}
 
 	return nil

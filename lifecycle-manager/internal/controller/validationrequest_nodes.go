@@ -135,8 +135,12 @@ func (r *ValidationRequestReconciler) addToSessionAndCheckEligibility(ctx contex
 		return false, false, fmt.Errorf("get node %q: %w", ns.Name, err)
 	}
 
-	if err := r.updateValidationSession(ctx, ns.Name, validationRequest.Name, resolvedTests); err != nil {
+	if err := r.updateValidationSession(ctx, ns.Name, validationRequest, resolvedTests); err != nil {
 		return true, false, fmt.Errorf("ensure session on node %q: %w", ns.Name, err)
+	}
+
+	if !validationBootMatches(validationRequest, &node) {
+		return true, false, nil
 	}
 
 	activeValidationRequest := node.Annotations[annotationActiveValidationRequest]
@@ -162,8 +166,8 @@ func (r *ValidationRequestReconciler) addToSessionAndCheckEligibility(ctx contex
 	return true, true, nil
 }
 
-func (r *ValidationRequestReconciler) updateValidationSession(ctx context.Context, nodeName,
-	validationRequestName string, tests []string) error {
+func (r *ValidationRequestReconciler) updateValidationSession(ctx context.Context, nodeName string,
+	validationRequest *v1alpha1.ValidationRequest, tests []string) error {
 	return r.patchNodeWithRetry(ctx, nodeName, func(node *corev1.Node) (bool, error) {
 		entries, err := annotationutil.ParseValidationSession(node.Annotations[annotationutil.ValidationSessionKey])
 		if err != nil {
@@ -171,12 +175,16 @@ func (r *ValidationRequestReconciler) updateValidationSession(ctx context.Contex
 		}
 
 		for _, e := range entries {
-			if e.Name == validationRequestName {
+			if e.Name == validationRequest.Name {
 				return false, nil
 			}
 		}
 
-		entries = append(entries, annotationutil.ValidationSessionEntry{Name: validationRequestName, Tests: tests})
+		allowed := requestAllowsCordonRelease(validationRequest)
+		entries = append(entries, annotationutil.ValidationSessionEntry{
+			Name: validationRequest.Name, Tests: tests,
+			BootID: validationRequest.Annotations[annotationutil.ValidationBootID], CordonReleaseAllowed: &allowed,
+		})
 
 		if node.Annotations == nil {
 			node.Annotations = make(map[string]string)
@@ -209,8 +217,7 @@ func (r *ValidationRequestReconciler) releaseNodesFromSuccessfulRequest(ctx cont
 		var violation *readinessViolation
 
 		err := r.patchNodeWithRetry(ctx, ns.Name, func(node *corev1.Node) (bool, error) {
-			criterion, err := evaluateCriteria(ctx, r.Client, node, r.Config.Validation.Spec.ReadinessCriteria,
-				r.ReadinessPrograms, r.ResourceSliceWatch.Enabled)
+			criterion, err := r.failedReleaseCriterion(ctx, node, validationRequest)
 			if err != nil {
 				return false, fmt.Errorf("check readiness of node %q: %w", node.Name, err)
 			}
@@ -221,7 +228,14 @@ func (r *ValidationRequestReconciler) releaseNodesFromSuccessfulRequest(ctx cont
 				return false, nil
 			}
 
-			return releaseNodeFromSession(node, validationRequest.Name, supersedeTests, r.Config.Validation.Spec.SchedulingGate)
+			gate := r.schedulingGateForRelease(validationRequest, node)
+
+			changed, err := releaseNodeFromSession(node, validationRequest.Name, supersedeTests, gate)
+			if err == nil {
+				r.logRetainedCordon(ctx, validationRequest, node, gate)
+			}
+
+			return changed, err
 		})
 		if err != nil {
 			return nil, fmt.Errorf("release node %q from successful request: %w", ns.Name, err)
@@ -233,6 +247,16 @@ func (r *ValidationRequestReconciler) releaseNodesFromSuccessfulRequest(ctx cont
 	}
 
 	return nil, nil
+}
+
+// logRetainedCordon records that a released node kept a cordon that NVSentinel did not apply.
+func (r *ValidationRequestReconciler) logRetainedCordon(ctx context.Context,
+	validationRequest *v1alpha1.ValidationRequest, node *corev1.Node, gate *v1alpha1.SchedulingGateConfig) {
+	if gate != r.Config.Validation.Spec.SchedulingGate &&
+		len(node.Annotations[annotationutil.ValidationSessionKey]) == 0 {
+		slog.InfoContext(ctx, "Validation released the node but kept a cordon that NVSentinel did not apply",
+			"validationRequest", validationRequest.Name, "node", node.Name)
+	}
 }
 
 // checkNodesReadyForRelease evaluates the readiness criteria against the live Node of every node of the request and
@@ -251,8 +275,7 @@ func (r *ValidationRequestReconciler) checkNodesReadyForRelease(ctx context.Cont
 			return nil, fmt.Errorf("get node %q before validation release: %w", ns.Name, err)
 		}
 
-		criterion, err := evaluateCriteria(ctx, r.Client, &node, r.Config.Validation.Spec.ReadinessCriteria,
-			r.ReadinessPrograms, r.ResourceSliceWatch.Enabled)
+		criterion, err := r.failedReleaseCriterion(ctx, &node, validationRequest)
 		if err != nil {
 			return nil, fmt.Errorf("check readiness of node %q: %w", ns.Name, err)
 		}
@@ -265,6 +288,57 @@ func (r *ValidationRequestReconciler) checkNodesReadyForRelease(ctx context.Cont
 	return violations, nil
 }
 
+func validationBootMatches(request *v1alpha1.ValidationRequest, node *corev1.Node) bool {
+	boot, bound := request.Annotations[annotationutil.ValidationBootID]
+	return !bound || (boot != "" && boot == node.Status.NodeInfo.BootID && annotationutil.HasNodeOwner(request, node))
+}
+
+func (r *ValidationRequestReconciler) failedReleaseCriterion(ctx context.Context, node *corev1.Node,
+	request *v1alpha1.ValidationRequest) (string, error) {
+	entries, err := annotationutil.ParseValidationSession(node.Annotations[annotationutil.ValidationSessionKey])
+	if err != nil {
+		return "", err
+	}
+
+	for _, entry := range entries {
+		if entry.Name == request.Name && entry.BootID != "" &&
+			entry.BootID != request.Annotations[annotationutil.ValidationBootID] {
+			return "validated-boot", nil
+		}
+	}
+
+	if !validationBootMatches(request, node) {
+		return "validated-boot", nil
+	}
+
+	if _, bound := request.Annotations[annotationutil.ValidationBootID]; bound {
+		if !annotationutil.IsEmptyValue(node.Annotations[annotationutil.QuarantineHealthEvent]) {
+			return "active-quarantine", nil
+		}
+
+		if !requiredTestsPassed(request, node.Name) {
+			return "required-test-passed", nil
+		}
+	}
+
+	return evaluateCriteria(ctx, r.Client, node, r.Config.Validation.Spec.ReadinessCriteria,
+		r.ReadinessPrograms, r.ResourceSliceWatch.Enabled)
+}
+
+func requiredTestsPassed(request *v1alpha1.ValidationRequest, nodeName string) bool {
+	for _, test := range request.Spec.Tests {
+		passed := slices.ContainsFunc(request.Status.TestGroups, func(group v1alpha1.TestGroupStatus) bool {
+			return group.Phase == v1alpha1.PhaseSucceeded && slices.Contains(group.Nodes, nodeName) &&
+				slices.Contains(group.Tests, test)
+		})
+		if !passed {
+			return false
+		}
+	}
+
+	return len(request.Spec.Tests) > 0
+}
+
 // releaseNodesFromDeletedRequest removes the deleted request from the session of every node. A node whose session
 // becomes empty is released only when it satisfies the readiness criteria; otherwise its scheduling gate is retained.
 func (r *ValidationRequestReconciler) releaseNodesFromDeletedRequest(ctx context.Context,
@@ -273,7 +347,15 @@ func (r *ValidationRequestReconciler) releaseNodesFromDeletedRequest(ctx context
 		retainedCriterion := ""
 
 		err := r.patchNodeWithRetry(ctx, ns.Name, func(node *corev1.Node) (bool, error) {
-			schedulingGate, criterion, err := r.schedulingGateForDeletion(ctx, node, validationRequest.Name)
+			// Retain a failed entry so deleting a second, unrelated request cannot release the gate.
+			_, quarantine := validationRequest.Annotations[annotationCordonPreExisting]
+
+			_, bound := validationRequest.Annotations[annotationutil.ValidationBootID]
+			if quarantine || bound {
+				return markNodeSessionEntryFailed(node, validationRequest.Name)
+			}
+
+			schedulingGate, criterion, err := r.schedulingGateForDeletion(ctx, node, validationRequest)
 			if err != nil {
 				return false, err
 			}
@@ -303,7 +385,7 @@ func (r *ValidationRequestReconciler) releaseNodesFromDeletedRequest(ctx context
 // carries, is treated as failed so the deletion completes with the gate retained instead of waiting for the Node to
 // change.
 func (r *ValidationRequestReconciler) schedulingGateForDeletion(ctx context.Context, node *corev1.Node,
-	validationRequestName string) (*v1alpha1.SchedulingGateConfig, string, error) {
+	validationRequest *v1alpha1.ValidationRequest) (*v1alpha1.SchedulingGateConfig, string, error) {
 	criterion, err := evaluateCriteria(ctx, r.Client, node, r.Config.Validation.Spec.ReadinessCriteria,
 		r.ReadinessPrograms, r.ResourceSliceWatch.Enabled)
 	if err != nil {
@@ -312,7 +394,7 @@ func (r *ValidationRequestReconciler) schedulingGateForDeletion(ctx context.Cont
 		}
 
 		slog.WarnContext(ctx, "Readiness criterion could not be evaluated while deleting a validation request; "+
-			"treating it as failed", "validationRequest", validationRequestName, "node", node.Name,
+			"treating it as failed", "validationRequest", validationRequest.Name, "node", node.Name,
 			"criterion", criterion, "error", err)
 	}
 
@@ -320,7 +402,48 @@ func (r *ValidationRequestReconciler) schedulingGateForDeletion(ctx context.Cont
 		return nil, criterion, nil
 	}
 
-	return r.Config.Validation.Spec.SchedulingGate, "", nil
+	return r.schedulingGateForRelease(validationRequest, node), "", nil
+}
+
+const annotationCordonPreExisting = annotationutil.CordonPreExisting
+
+// Requests without a recorded cordon decision retain their configured release behavior.
+func requestAllowsCordonRelease(request *v1alpha1.ValidationRequest) bool {
+	preExisting, recorded := request.Annotations[annotationCordonPreExisting]
+
+	return !recorded || preExisting == "false"
+}
+
+// schedulingGateForRelease preserves a pre-existing cordon unless another request in this session authorizes
+// its release. Taints still follow the configured policy.
+func (r *ValidationRequestReconciler) schedulingGateForRelease(validationRequest *v1alpha1.ValidationRequest,
+	node *corev1.Node) *v1alpha1.SchedulingGateConfig {
+	gate := r.Config.Validation.Spec.SchedulingGate
+	if gate == nil || !gate.Cordon.Remove || !node.Spec.Unschedulable ||
+		requestAllowsCordonRelease(validationRequest) || sessionAllowsCordonRelease(node) {
+		return gate
+	}
+
+	keepCordon := *gate
+	keepCordon.Cordon.Remove = false
+
+	return &keepCordon
+}
+
+func sessionAllowsCordonRelease(node *corev1.Node) bool {
+	entries, err := annotationutil.ParseValidationSession(node.Annotations[annotationutil.ValidationSessionKey])
+	if err != nil {
+		// releaseNodeFromSession reports this error before it changes the node.
+		return false
+	}
+
+	return entriesAllowCordonRelease(entries)
+}
+
+func entriesAllowCordonRelease(entries []annotationutil.ValidationSessionEntry) bool {
+	return slices.ContainsFunc(entries, func(entry annotationutil.ValidationSessionEntry) bool {
+		return entry.CordonReleaseAllowed == nil || *entry.CordonReleaseAllowed
+	})
 }
 
 func releaseNodeFromSession(node *corev1.Node, validationRequestName string, supersedeTests []string,
@@ -355,11 +478,26 @@ func releaseNodeFromSession(node *corev1.Node, validationRequestName string, sup
 		changed = true
 	}
 
+	if pending := node.Annotations[annotationutil.QuarantineValidationRequest]; pending != "" {
+		if !completesHandoff(pending, validationRequestName, entries) {
+			return changed, nil
+		}
+
+		delete(node.Annotations, annotationutil.QuarantineValidationRequest)
+
+		changed = true
+	}
+
 	if sessionBecameEmpty && applySchedulingGateRelease(node, schedulingGate) {
 		changed = true
 	}
 
 	return changed, nil
+}
+
+// Another request can finish before the boot-bound request registers its session entry.
+func completesHandoff(pending, name string, entries []annotationutil.ValidationSessionEntry) bool {
+	return pending == name && requestBootBound(entries, name)
 }
 
 func markNodeSessionEntryFailed(node *corev1.Node, validationRequestName string) (bool, error) {
@@ -496,18 +634,37 @@ func (r *ValidationRequestReconciler) patchNodeWithRetry(ctx context.Context, no
 	})
 }
 
+func requestBootBound(entries []annotationutil.ValidationSessionEntry, name string) bool {
+	return slices.ContainsFunc(entries, func(e annotationutil.ValidationSessionEntry) bool {
+		return e.Name == name && e.BootID != ""
+	})
+}
+
+func supersededBy(e annotationutil.ValidationSessionEntry, tests []string, bootBound bool) bool {
+	return tests != nil && e.Failed && (e.BootID == "" || bootBound) && sameTests(e.Tests, tests)
+}
+
 func removeSessionEntry(entries []annotationutil.ValidationSessionEntry, validationRequestName string,
 	supersedeTests []string) (remaining []annotationutil.ValidationSessionEntry, sessionBecameEmpty bool) {
+	bootBound := requestBootBound(entries, validationRequestName)
 	for _, e := range entries {
 		if e.Name == validationRequestName {
 			continue
 		}
 
-		if supersedeTests != nil && e.Failed && sameTests(e.Tests, supersedeTests) {
+		if supersededBy(e, supersedeTests, bootBound) {
 			continue
 		}
 
 		remaining = append(remaining, e)
+	}
+
+	if len(remaining) != len(entries) && entriesAllowCordonRelease(entries) {
+		// Keep authorization until every request has finished, independently of the current gate configuration.
+		allowed := true
+		for i := range remaining {
+			remaining[i].CordonReleaseAllowed = &allowed
+		}
 	}
 
 	return remaining, len(entries) > 0 && len(remaining) == 0
