@@ -16,6 +16,7 @@ package validation
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -219,11 +220,8 @@ func (c *ValidationClient) verifyEvictedInitiator(ctx context.Context, node, id 
 		return query.Or(query.In("healtheventstatus.nodequarantined", values),
 			query.In("healtheventstatus.nodeQuarantined", values))
 	}
-	// Reject a later session boundary or an admitted fault after this repair. A burst stores the fault that opened
-	// the session in the initiator's millisecond, so document IDs order events that share a timestamp.
-	later := query.Or(query.Gt("createdAt", record.CreatedAt),
-		query.And(query.Eq("createdAt", record.CreatedAt), query.Gt("_id", id)))
-	boundary := query.And(later,
+	// Reject a later session boundary or an admitted fault after this repair.
+	boundary := query.And(storedAfter(record.CreatedAt, id),
 		statuses(string(model.Quarantined), string(model.UnQuarantined), string(model.Cancelled)))
 	laterFault := query.And(query.Gt("createdAt", restart.CreatedAt),
 		query.Or(query.Eq("healthevent.ishealthy", false), query.Eq("healthevent.ishealthy", nil)),
@@ -242,6 +240,17 @@ func (c *ValidationClient) verifyEvictedInitiator(ctx context.Context, node, id 
 	}
 
 	return nil
+}
+
+// A burst stores the fault that opened the session in the initiator's millisecond. MongoDB ObjectIDs grow with
+// insertion and order such events. Other IDs carry no order, so every event sharing the timestamp counts as later.
+func storedAfter(createdAt time.Time, id string) query.Condition {
+	if raw, err := hex.DecodeString(id); err != nil || len(raw) != 12 {
+		return query.And(query.Gte("createdAt", createdAt), query.Ne("_id", id))
+	}
+
+	return query.Or(query.Gt("createdAt", createdAt),
+		query.And(query.Eq("createdAt", createdAt), query.Gt("_id", id)))
 }
 
 // The generic provider stores its pre-reboot boot ID in the SignalSent condition.

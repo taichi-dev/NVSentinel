@@ -16,9 +16,12 @@ package validation
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/nvidia/nvsentinel/store-client/pkg/query"
 )
 
 func TestRebootSucceededRequiresDistinctBootIDs(t *testing.T) {
@@ -40,4 +43,18 @@ func TestRebootSucceededRequiresDistinctBootIDs(t *testing.T) {
 			require.Equal(t, tc.want, rebootSucceeded(conditions, tc.current))
 		})
 	}
+}
+
+func TestStoredAfterOrdersSharedTimestampsOnlyByObjectID(t *testing.T) {
+	at := time.Now()
+
+	sql, _ := query.New().Build(storedAfter(at, "6b10dc92b017e4065a596d7d")).ToSQL()
+	require.Contains(t, sql, "id > ")
+	require.NotContains(t, sql, "created_at >=")
+
+	// PostgreSQL IDs are random UUIDs.
+	sql, _ = query.New().Build(storedAfter(at, "0b9c7d7e-2f6a-4c1d-9a51-3d0f6c1e8a42")).ToSQL()
+	require.Contains(t, sql, "created_at >=")
+	require.Contains(t, sql, "id != ")
+	require.NotContains(t, sql, "id > ")
 }

@@ -8807,13 +8807,13 @@ func TestContactSupportHoldSurvivesActionChange(t *testing.T) {
 func TestValidationRequiresCurrentCompletedReboot(t *testing.T) {
 	ctx := t.Context()
 	const nodeName = "validate-reboot"
-	const eventID = "fault-a"
+	const eventID = "6b10dc92b017e4065a596d02"
 	created := time.Now().UTC().Truncate(time.Second)
-	const crName = "maintenance-validate-reboot-fault-a"
+	const crName = "maintenance-validate-reboot-6b10dc92b017e4065a596d02"
 	var cfg config.TomlConfig
 	cfg.Validation = validationConfig([]config.ValidationRuleSet{{Enabled: true, Name: "always", Version: "1", Match: config.Match{Any: []config.Rule{{Kind: "HealthEvent", Expression: "true"}}}, Tests: []string{"quick"}}})
 	cfg.Validation.RequireCompletedReboot = true
-	annotations := map[string]string{common.QuarantineValidationHealthEventAnnotationKey: `[{"id":"fault-a","nodeName":"validate-reboot","tests":["quick"]}]`, "latestFaultRemediationState": fmt.Sprintf(`{"equivalenceGroups":{"restart":{"maintenanceCR":"%s","createdAt":"%s"}}}`, crName, created.Format(time.RFC3339))}
+	annotations := map[string]string{common.QuarantineValidationHealthEventAnnotationKey: `[{"id":"6b10dc92b017e4065a596d02","nodeName":"validate-reboot","tests":["quick"]}]`, "latestFaultRemediationState": fmt.Sprintf(`{"equivalenceGroups":{"restart":{"maintenanceCR":"%s","createdAt":"%s"}}}`, crName, created.Format(time.RFC3339))}
 	createE2ETestNode(ctx, t, nodeName, annotations, nil, nil, true)
 	nodes := e2eTestClient.CoreV1().Nodes()
 	t.Cleanup(func() { _ = nodes.Delete(context.Background(), nodeName, metav1.DeleteOptions{}) })
@@ -8975,9 +8975,9 @@ func TestValidationRequiresCurrentCompletedReboot(t *testing.T) {
 		check(t, false)
 		intervening = nil
 		// A burst stores the fault that opened this quarantine in the same millisecond as the retried initiator.
-		sameInstantBoundary = "fault-b"
+		sameInstantBoundary = "6b10dc92b017e4065a596d03"
 		check(t, false)
-		sameInstantBoundary = "fault-0"
+		sameInstantBoundary = "6b10dc92b017e4065a596d00"
 		lookups = nil
 		check(t, true)
 		require.Len(t, lookups, 11)
