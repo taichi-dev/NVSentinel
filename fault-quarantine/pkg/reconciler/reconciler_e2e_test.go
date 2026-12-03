@@ -8829,16 +8829,20 @@ func TestValidationRequiresCurrentCompletedReboot(t *testing.T) {
 	var lookups []string
 	var intervening *datastore.HealthEventWithStatus
 	var historyErr error
+	var sameInstantBoundary string
 	store := &mockHealthEventStore{findLatestHealthEventByQueryFn: func(_ context.Context, q datastore.QueryBuilder) (*datastore.HealthEventWithStatus, error) {
 		sql, args := q.ToSQL()
 		if sql != "id = $1" {
-			require.Contains(t, sql, "id !=")
-			require.Contains(t, sql, "created_at >=")
+			require.Contains(t, sql, "id > ")
 			require.Contains(t, args, eventID)
 			require.Contains(t, args, created)
 			filter := fmt.Sprint(q.ToMongo())
-			for _, term := range []string{"$gte", "$gt", "$ne", "healthevent.nodename", nodeName, "healtheventstatus.nodequarantined", "Quarantined", "UnQuarantined", "Cancelled", "createdAt"} {
+			for _, term := range []string{"$gt", "_id", "healthevent.nodename", nodeName, "healtheventstatus.nodequarantined", "Quarantined", "UnQuarantined", "Cancelled", "createdAt"} {
 				require.Contains(t, filter, term)
+			}
+			// Emulate the store for boundaries written in the initiator's millisecond: document IDs order them.
+			if tied := sameInstantBoundary; tied != "" && (strings.Contains(sql, "created_at >=") || tied > eventID) {
+				return &datastore.HealthEventWithStatus{CreatedAt: created.Add(-time.Minute)}, historyErr
 			}
 			return intervening, historyErr
 		}
@@ -8970,6 +8974,10 @@ func TestValidationRequiresCurrentCompletedReboot(t *testing.T) {
 		intervening = &datastore.HealthEventWithStatus{CreatedAt: created}
 		check(t, false)
 		intervening = nil
+		// A burst stores the fault that opened this quarantine in the same millisecond as the retried initiator.
+		sameInstantBoundary = "fault-b"
+		check(t, false)
+		sameInstantBoundary = "fault-0"
 		lookups = nil
 		check(t, true)
 		require.Len(t, lookups, 11)
