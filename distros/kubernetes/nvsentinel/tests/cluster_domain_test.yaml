@@ -22,6 +22,8 @@ release:
 templates:
   - charts/mongodb-store/templates/certmanager.yaml
   - charts/mongodb-store/templates/jobs.yaml
+  # Rendered too because the Job above checksum-annotates it.
+  - charts/mongodb-store/templates/configmap.yaml
   - charts/health-events-analyzer/templates/deployment.yaml
   # Rendered too because the deployment above checksum-annotates it.
   - charts/health-events-analyzer/templates/configmap.yaml

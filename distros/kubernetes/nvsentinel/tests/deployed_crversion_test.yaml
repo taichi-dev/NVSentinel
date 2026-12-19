@@ -17,12 +17,15 @@
 suite: deployed crVersion check
 templates:
   - charts/mongodb-store/templates/jobs.yaml
+  # Rendered too because the Job checksum-annotates it; no test targets it.
+  - charts/mongodb-store/templates/configmap.yaml
 set:
   global.mongodbStore.enabled: true
   mongodb-store.useBitnami: false
   mongodb-store.usePerconaOperator: true
 tests:
   - it: grants nothing and adds no init container by default
+    template: charts/mongodb-store/templates/jobs.yaml
     asserts:
       - notContains:
           path: rules
@@ -41,6 +44,7 @@ tests:
   # The grant and the check are gated on one value, so an install can never
   # carry the permission without the check that justifies it.
   - it: adds the init container when enabled
+    template: charts/mongodb-store/templates/jobs.yaml
     set:
       mongodb-store.validateDeployedCrVersion: true
     asserts:
@@ -52,6 +56,7 @@ tests:
         documentIndex: 3
 
   - it: grants list on perconaservermongodbs when enabled
+    template: charts/mongodb-store/templates/jobs.yaml
     set:
       mongodb-store.validateDeployedCrVersion: true
     asserts:
@@ -65,6 +70,7 @@ tests:
 
   # Bitnami has no custom resource to read, so neither half may appear.
   - it: stays absent on the Bitnami backend even when enabled
+    template: charts/mongodb-store/templates/jobs.yaml
     set:
       mongodb-store.useBitnami: true
       mongodb-store.usePerconaOperator: false
@@ -89,6 +95,7 @@ tests:
   # silently skipping on an empty version. The resource is listed, not named,
   # so an empty result means absent rather than misnamed.
   - it: carries the operator tag into the script and lists the resource
+    template: charts/mongodb-store/templates/jobs.yaml
     set:
       mongodb-store.validateDeployedCrVersion: true
     asserts:
@@ -104,6 +111,7 @@ tests:
   # The bundled setup Job creates the deployment platform connector's
   # idempotency index from the same script as the external one.
   - it: creates the idempotency index in the bundled setup Job
+    template: charts/mongodb-store/templates/jobs.yaml
     documentSelector:
       path: kind
       value: Job

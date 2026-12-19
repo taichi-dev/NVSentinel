@@ -1,0 +1,44 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
+# Lives in the umbrella suite because the mongodb-store Job calls umbrella
+# helpers, so it cannot render with its subchart alone.
+suite: mongodb-store init job
+release:
+  name: nvsentinel
+  namespace: nvsentinel
+templates:
+  - charts/mongodb-store/templates/jobs.yaml
+  # Rendered too because the Job checksum-annotates it; no test targets it.
+  - charts/mongodb-store/templates/configmap.yaml
+set:
+  global.mongodbStore.enabled: true
+tests:
+  # Argo CD syncs the Job as a regular resource. Its name carries the TTL and
+  # a hash of its spec, so a changed spec is a new Job rather than a replace,
+  # which Server-Side Diff cannot dry-run on an immutable Job.
+  - it: names the Job by its spec and does not ask Argo CD to replace it
+    template: charts/mongodb-store/templates/jobs.yaml
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - matchRegex:
+          path: metadata.name
+          pattern: ^create-mongodb-database-2592000-[0-9a-f]{8}$
+      - isNull:
+          path: metadata.annotations["argocd.argoproj.io/sync-options"]
+      - exists:
+          path: spec.template.metadata.annotations["checksum/mongodb-config"]

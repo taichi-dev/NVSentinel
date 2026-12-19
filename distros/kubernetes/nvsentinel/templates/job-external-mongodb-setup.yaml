@@ -22,11 +22,10 @@ platform connector's idempotency index.
 When using internal MongoDB (mongodbStore.enabled=true), the equivalent job runs
 inside the mongodb-store subchart instead.
 */}}
-{{- $useExternalMongodb := and .Values.global.datastore
-                               (eq .Values.global.datastore.provider "mongodb")
-                               (not .Values.global.mongodbStore.enabled) }}
+{{- /* The setup Job's spec, rendered once and both emitted and hashed into the
+       Job's name (nvsentinel.contentName). */}}
+{{- define "nvsentinel.externalMongoInitJobSpec" -}}
 {{- $setupJob := ((.Values.global.datastore).setupJob) | default dict }}
-{{- if and $useExternalMongodb (ne ($setupJob.enabled | toString) "false") }}
 {{- $image := ($setupJob.image) | default dict }}
 {{- $imageRepo := $image.repository | default "ghcr.io/rtsp/docker-mongosh" }}
 {{- $imageTag := $image.tag | default "2.5.2" }}
@@ -61,166 +60,178 @@ inside the mongodb-store subchart instead.
 
 {{- $needCertVolume := or (ne $caSecretName "") (ne $clientCertSecretName "") }}
 
+ttlSecondsAfterFinished: 86400
+activeDeadlineSeconds: 600
+template:
+  metadata:
+    annotations:
+      # The script reads the database, collections and TTL from the datastore
+      # ConfigMap, so its data is part of the spec, and a change to it is a
+      # new Job.
+      checksum/datastore-config: {{ pick (include (print $.Template.BasePath "/configmap-datastore.yaml") . | fromYaml) "data" | toYaml | sha256sum }}
+  spec:
+    {{- with .Values.global.imagePullSecrets }}
+    imagePullSecrets:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    containers:
+    - name: mongo-setup
+      image: "{{ $imageRepo }}:{{ $imageTag }}"
+      imagePullPolicy: {{ $imagePullPolicy }}
+      command:
+        - sh
+        - -c
+        - |
+          set -e
+
+          echo "=============================="
+          echo "Starting external MongoDB setup job..."
+          echo "=============================="
+          echo "MONGODB_URI:          [REDACTED]"
+          echo "MONGODB_DATABASE_NAME: $MONGODB_DATABASE_NAME"
+          echo "MONGODB_TLS_ENABLED:  $MONGODB_TLS_ENABLED"
+          echo "MONGODB_AUTH_MECHANISM: $MONGODB_AUTH_MECHANISM"
+
+          # Build mongosh connection arguments dynamically
+          MONGOSH_ARGS="$MONGODB_URI"
+
+          # TLS flags
+          if [ "$MONGODB_TLS_ENABLED" = "true" ]; then
+            MONGOSH_ARGS="$MONGOSH_ARGS --tls"
+            # CA cert may come from a dedicated CA secret or from the client cert secret
+            if [ -f /ca-certs/ca.crt ]; then
+              MONGOSH_ARGS="$MONGOSH_ARGS --tlsCAFile /ca-certs/ca.crt"
+              echo "Using CA cert: /ca-certs/ca.crt"
+            elif [ -f /client-certs/ca.crt ]; then
+              MONGOSH_ARGS="$MONGOSH_ARGS --tlsCAFile /client-certs/ca.crt"
+              echo "Using CA cert: /client-certs/ca.crt"
+            else
+              echo "No CA cert found, using system CAs"
+            fi
+          fi
+
+          # X.509 client cert (only for x509 auth mechanism)
+          if [ "$MONGODB_AUTH_MECHANISM" = "x509" ]; then
+            if [ -f /client-certs/tls.crt ] && [ -f /client-certs/tls.key ]; then
+              cat /client-certs/tls.crt /client-certs/tls.key > /tmp/client.pem
+              MONGOSH_ARGS="$MONGOSH_ARGS --tlsCertificateKeyFile /tmp/client.pem"
+              MONGOSH_ARGS="$MONGOSH_ARGS --authenticationMechanism MONGODB-X509"
+              echo "Using X.509 client certificate"
+            else
+              echo "ERROR: auth.mechanism=x509 but no client cert found at /client-certs/tls.crt"
+              exit 1
+            fi
+          fi
+
+          # SCRAM credentials (only if provided via adminSecret and not embedded in URI)
+          if [ -n "$MONGODB_ADMIN_USERNAME" ] && [ -n "$MONGODB_ADMIN_PASSWORD" ]; then
+            MONGOSH_ARGS="$MONGOSH_ARGS --username $MONGODB_ADMIN_USERNAME \
+              --password $MONGODB_ADMIN_PASSWORD \
+              --authenticationDatabase admin \
+              --authenticationMechanism SCRAM-SHA-256"
+            echo "Using SCRAM-SHA-256 with provided credentials"
+          fi
+
+          echo "=============================="
+          echo "Connecting to MongoDB and creating collections..."
+          echo "=============================="
+
+          until mongosh $MONGOSH_ARGS \
+            --eval "
+{{ include "nvsentinel.externalMongoInitEval" . | indent 14 }}
+            "
+          do
+            echo "Waiting for MongoDB to be ready...";
+            sleep 5;
+          done
+
+          echo "=============================="
+          echo "External MongoDB setup completed."
+          echo "=============================="
+      env:
+        - name: MONGODB_TLS_ENABLED
+          value: {{ $tlsEnabled | quote }}
+        - name: MONGODB_AUTH_MECHANISM
+          value: {{ $authMechanism | quote }}
+        {{- if eq $authMechanism "x509" }}
+        - name: MONGODB_APPLICATION_USER_DN
+          value: {{ (.Values.global.datastore.auth).x509ApplicationUserDN | default "CN=mongo-user-client,OU=DGXC,O=Nvidia,L=SantaClara,ST=California,C=US" | quote }}
+        - name: MONGODB_DGXCOPS_USER_DN
+          value: {{ (.Values.global.datastore.auth).x509DgxcopsUserDN | default "CN=mongo-dgxcops-client,OU=DGXC,O=Nvidia,L=SantaClara,ST=California,C=US" | quote }}
+        {{- end }}
+        {{- if ne $adminSecret "" }}
+        - name: MONGODB_ADMIN_USERNAME
+          valueFrom:
+            secretKeyRef:
+              name: {{ $adminSecret }}
+              key: username
+        - name: MONGODB_ADMIN_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ $adminSecret }}
+              key: password
+        {{- end }}
+      envFrom:
+        - configMapRef:
+            name: {{ .Release.Name }}-datastore-config
+        {{- include "nvsentinel.datastore.secretEnvFrom" . | nindent 8 }}
+      {{- if $needCertVolume }}
+      volumeMounts:
+        {{- if ne $clientCertSecretName "" }}
+        - name: mongo-client-certs
+          mountPath: /client-certs
+          readOnly: true
+        {{- end }}
+        {{- if ne $caSecretName "" }}
+        - name: mongo-ca-certs
+          mountPath: /ca-certs
+          readOnly: true
+        {{- end }}
+      {{- end }}
+    {{- if $needCertVolume }}
+    volumes:
+      {{- if ne $clientCertSecretName "" }}
+      # x509 auth: client cert secret (contains tls.crt, tls.key, and optionally ca.crt)
+      - name: mongo-client-certs
+        secret:
+          secretName: {{ $clientCertSecretName }}
+      {{- end }}
+      {{- if ne $caSecretName "" }}
+      # TLS only: CA cert secret (contains ca.crt)
+      - name: mongo-ca-certs
+        secret:
+          secretName: {{ $caSecretName }}
+      {{- end }}
+    {{- end }}
+    {{- with .Values.global.systemNodeSelector }}
+    nodeSelector:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with .Values.global.systemNodeTolerations }}
+    tolerations:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    restartPolicy: OnFailure
+{{- end }}
+
+{{- $useExternalMongodb := and .Values.global.datastore
+                               (eq .Values.global.datastore.provider "mongodb")
+                               (not .Values.global.mongodbStore.enabled) }}
+{{- $setupJob := ((.Values.global.datastore).setupJob) | default dict }}
+{{- if and $useExternalMongodb (ne ($setupJob.enabled | toString) "false") }}
+{{- $spec := include "nvsentinel.externalMongoInitJobSpec" . }}
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: {{ include "nvsentinel.externalMongoInitJobName" . }}
+  name: {{ include "nvsentinel.contentName" (list (include "nvsentinel.externalMongoInitJobBase" .) $spec) | quote }}
   labels:
     {{- include "nvsentinel.labelsWithName" (dict "context" . "name" "external-mongodb-setup") | nindent 4 }}
     app.kubernetes.io/component: mongodb-init
-  annotations:
-    # Argo: recreate this immutable Job on sync if the first run Failed and the
-    # name (TTL, script hash) did not change. Not a Helm hook: the deployment
-    # platform connector's replicas are ready only once the idempotency index
-    # this script creates exists, and a post-install hook (Argo PostSync) runs
-    # only once the pods are ready, so the two would wait for each other. The
-    # bundled mongodb-store Job is a plain Job for the same reason.
-    argocd.argoproj.io/sync-options: Force=true,Replace=true
+  # Not a Helm hook: the deployment platform connector's replicas are ready only
+  # once the idempotency index this script creates exists, and a post-install
+  # hook (Argo PostSync) runs only once the pods are ready, so the two would
+  # wait for each other. The bundled mongodb-store Job is a plain Job for the
+  # same reason.
 spec:
-  ttlSecondsAfterFinished: 86400
-  activeDeadlineSeconds: 600
-  template:
-    spec:
-      {{- with .Values.global.imagePullSecrets }}
-      imagePullSecrets:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      containers:
-      - name: mongo-setup
-        image: "{{ $imageRepo }}:{{ $imageTag }}"
-        imagePullPolicy: {{ $imagePullPolicy }}
-        command:
-          - sh
-          - -c
-          - |
-            set -e
-
-            echo "=============================="
-            echo "Starting external MongoDB setup job..."
-            echo "=============================="
-            echo "MONGODB_URI:          [REDACTED]"
-            echo "MONGODB_DATABASE_NAME: $MONGODB_DATABASE_NAME"
-            echo "MONGODB_TLS_ENABLED:  $MONGODB_TLS_ENABLED"
-            echo "MONGODB_AUTH_MECHANISM: $MONGODB_AUTH_MECHANISM"
-
-            # Build mongosh connection arguments dynamically
-            MONGOSH_ARGS="$MONGODB_URI"
-
-            # TLS flags
-            if [ "$MONGODB_TLS_ENABLED" = "true" ]; then
-              MONGOSH_ARGS="$MONGOSH_ARGS --tls"
-              # CA cert may come from a dedicated CA secret or from the client cert secret
-              if [ -f /ca-certs/ca.crt ]; then
-                MONGOSH_ARGS="$MONGOSH_ARGS --tlsCAFile /ca-certs/ca.crt"
-                echo "Using CA cert: /ca-certs/ca.crt"
-              elif [ -f /client-certs/ca.crt ]; then
-                MONGOSH_ARGS="$MONGOSH_ARGS --tlsCAFile /client-certs/ca.crt"
-                echo "Using CA cert: /client-certs/ca.crt"
-              else
-                echo "No CA cert found, using system CAs"
-              fi
-            fi
-
-            # X.509 client cert (only for x509 auth mechanism)
-            if [ "$MONGODB_AUTH_MECHANISM" = "x509" ]; then
-              if [ -f /client-certs/tls.crt ] && [ -f /client-certs/tls.key ]; then
-                cat /client-certs/tls.crt /client-certs/tls.key > /tmp/client.pem
-                MONGOSH_ARGS="$MONGOSH_ARGS --tlsCertificateKeyFile /tmp/client.pem"
-                MONGOSH_ARGS="$MONGOSH_ARGS --authenticationMechanism MONGODB-X509"
-                echo "Using X.509 client certificate"
-              else
-                echo "ERROR: auth.mechanism=x509 but no client cert found at /client-certs/tls.crt"
-                exit 1
-              fi
-            fi
-
-            # SCRAM credentials (only if provided via adminSecret and not embedded in URI)
-            if [ -n "$MONGODB_ADMIN_USERNAME" ] && [ -n "$MONGODB_ADMIN_PASSWORD" ]; then
-              MONGOSH_ARGS="$MONGOSH_ARGS --username $MONGODB_ADMIN_USERNAME \
-                --password $MONGODB_ADMIN_PASSWORD \
-                --authenticationDatabase admin \
-                --authenticationMechanism SCRAM-SHA-256"
-              echo "Using SCRAM-SHA-256 with provided credentials"
-            fi
-
-            echo "=============================="
-            echo "Connecting to MongoDB and creating collections..."
-            echo "=============================="
-
-            until mongosh $MONGOSH_ARGS \
-              --eval "
-{{ include "nvsentinel.externalMongoInitEval" . | indent 16 }}
-              "
-            do
-              echo "Waiting for MongoDB to be ready...";
-              sleep 5;
-            done
-
-            echo "=============================="
-            echo "External MongoDB setup completed."
-            echo "=============================="
-        env:
-          - name: MONGODB_TLS_ENABLED
-            value: {{ $tlsEnabled | quote }}
-          - name: MONGODB_AUTH_MECHANISM
-            value: {{ $authMechanism | quote }}
-          {{- if eq $authMechanism "x509" }}
-          - name: MONGODB_APPLICATION_USER_DN
-            value: {{ (.Values.global.datastore.auth).x509ApplicationUserDN | default "CN=mongo-user-client,OU=DGXC,O=Nvidia,L=SantaClara,ST=California,C=US" | quote }}
-          - name: MONGODB_DGXCOPS_USER_DN
-            value: {{ (.Values.global.datastore.auth).x509DgxcopsUserDN | default "CN=mongo-dgxcops-client,OU=DGXC,O=Nvidia,L=SantaClara,ST=California,C=US" | quote }}
-          {{- end }}
-          {{- if ne $adminSecret "" }}
-          - name: MONGODB_ADMIN_USERNAME
-            valueFrom:
-              secretKeyRef:
-                name: {{ $adminSecret }}
-                key: username
-          - name: MONGODB_ADMIN_PASSWORD
-            valueFrom:
-              secretKeyRef:
-                name: {{ $adminSecret }}
-                key: password
-          {{- end }}
-        envFrom:
-          - configMapRef:
-              name: {{ .Release.Name }}-datastore-config
-          {{- include "nvsentinel.datastore.secretEnvFrom" . | nindent 10 }}
-        {{- if $needCertVolume }}
-        volumeMounts:
-          {{- if ne $clientCertSecretName "" }}
-          - name: mongo-client-certs
-            mountPath: /client-certs
-            readOnly: true
-          {{- end }}
-          {{- if ne $caSecretName "" }}
-          - name: mongo-ca-certs
-            mountPath: /ca-certs
-            readOnly: true
-          {{- end }}
-        {{- end }}
-      {{- if $needCertVolume }}
-      volumes:
-        {{- if ne $clientCertSecretName "" }}
-        # x509 auth: client cert secret (contains tls.crt, tls.key, and optionally ca.crt)
-        - name: mongo-client-certs
-          secret:
-            secretName: {{ $clientCertSecretName }}
-        {{- end }}
-        {{- if ne $caSecretName "" }}
-        # TLS only: CA cert secret (contains ca.crt)
-        - name: mongo-ca-certs
-          secret:
-            secretName: {{ $caSecretName }}
-        {{- end }}
-      {{- end }}
-      {{- with .Values.global.systemNodeSelector }}
-      nodeSelector:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      {{- with .Values.global.systemNodeTolerations }}
-      tolerations:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      restartPolicy: OnFailure
+  {{- $spec | trim | nindent 2 }}
 {{- end }}
