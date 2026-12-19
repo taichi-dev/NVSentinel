@@ -344,9 +344,9 @@ A completed Job is immutable. Changing `oplogSizeMB` (or the replica-member list
 
 ### HealthEvents TTL
 
-`collectionExpirySeconds` (default `2592000` / 30d). Same key for external Mongo. The init Job is `create-mongodb-database-<seconds>-<scriptHash>` (`-l app.kubernetes.io/name=create-mongodb-database`).
+`collectionExpirySeconds` (default `2592000` / 30d). Same key for external Mongo. The init Job is `create-mongodb-database-<seconds>-<specHash>` (`-l app.kubernetes.io/name=create-mongodb-database`).
 
-A completed Job is immutable. TTL, oplog size, and a hash of the mongosh init script are in the Job name so Helm/Argo create a new Job when expiry, oplog, or indexes change. Argo also has `Force=true,Replace=true` so a Failed first run is recreated on sync. For Helm, if you need to rerun the same script, delete the Job by that label and upgrade.
+A Job's spec is immutable. The name carries the TTL and a hash of the Job's spec, which includes a checksum of the `mongodb-config` data the scripts read, so Helm and Argo CD create a new Job and delete the old one when expiry, oplog size, indexes, images or any other part of the Job change. An unchanged Job keeps its name and does not run again, including after a Failed run: to rerun it, delete the Job by that label and upgrade or re-sync.
 
 ```yaml
 mongodb-store:

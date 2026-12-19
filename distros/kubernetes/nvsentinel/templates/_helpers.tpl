@@ -24,20 +24,13 @@ Nil/empty → 2592000. Strings must be base-10 digits in 0–2147483647 (int("ab
 {{- end }}
 
 {{/*
-<release>-external-mongodb-setup-<ttl>-<scriptHash> so a TTL or init-script
-change is a new Job, not a patch on a completed one.
+<release>-external-mongodb-setup-<ttl>, the base of the external MongoDB setup
+Job's name; nvsentinel.contentName appends the spec hash and allows the base 54
+characters. The release name gives way to that limit, so the TTL is never cut.
 */}}
-{{- define "nvsentinel.externalMongoInitJobName" -}}
-{{- $ttl := include "nvsentinel.collectionExpirySeconds" . | toString -}}
-{{- /* A completed Job is immutable, so every value that shapes its pod (the
-     script, the datastore settings behind image, TLS and auth, pull secrets
-     and placement) is part of the name: a change renders a new Job instead of
-     patching the old one. */ -}}
-{{- $hash := print (include "nvsentinel.externalMongoInitEval" .) (toJson .Values.global.datastore) (toJson .Values.global.imagePullSecrets) (toJson .Values.global.systemNodeSelector) (toJson .Values.global.systemNodeTolerations) | sha256sum | trunc 8 -}}
-{{- /* The suffix carries the hash, so it is the release name that gives way
-     to the 63-character limit, never the hash. */ -}}
-{{- $suffix := printf "-external-mongodb-setup-%s-%s" $ttl $hash -}}
-{{- printf "%s%s" (.Release.Name | trunc (int (sub 63 (len $suffix))) | trimSuffix "-") $suffix -}}
+{{- define "nvsentinel.externalMongoInitJobBase" -}}
+{{- $suffix := printf "-external-mongodb-setup-%s" (include "nvsentinel.collectionExpirySeconds" . | toString) -}}
+{{- printf "%s%s" (.Release.Name | trunc (int (sub 54 (len $suffix))) | trimSuffix "-") $suffix -}}
 {{- end }}
 
 {{/*
