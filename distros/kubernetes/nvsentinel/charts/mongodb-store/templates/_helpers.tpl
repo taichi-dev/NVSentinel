@@ -141,16 +141,6 @@ Direct-connection hostnames for replSetResizeOplog (must run on every member).
 {{- end }}
 
 {{/*
-create-mongodb-database-<ttl>-<scriptHash> so a TTL, oplog size, or init-script
-change is a new Job, not a patch on a completed one.
-*/}}
-{{- define "mongodb-store.initJobName" -}}
-{{- $ttl := include "mongodb-store.collectionExpirySeconds" . | toString -}}
-{{- $hash := printf "%s\n%s\n%s\n%s\n%s" (include "mongodb-store.oplogSizeMB" .) (include "mongodb-store.oplogMemberHosts" .) (include "mongodb-store.initEval" .) (include "mongodb-store.oplogEval" .) (include "mongodb-store.oplogResizeEnabled" .) | sha256sum | trunc 8 -}}
-{{- printf "create-mongodb-database-%s-%s" $ttl $hash | trunc 63 -}}
-{{- end }}
-
-{{/*
 Expand the name of the chart.
 */}}
 {{- define "nvsentinel.name" -}}

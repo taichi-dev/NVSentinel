@@ -208,7 +208,7 @@ Use the **exact connection string** your provider shows in its console as the **
 
 You do **not** need to manually create the `HealthEventsDatabase` database or any collections
 in any of the CSPs below. On `helm install`, and on every upgrade that changes the Job name, NVSentinel
-automatically runs the `<release>-external-mongodb-setup-<collectionExpirySeconds>-<hash>` Job (`-l app.kubernetes.io/name=external-mongodb-setup`) which:
+automatically runs the `<release>-external-mongodb-setup-<collectionExpirySeconds>-<specHash>` Job (`-l app.kubernetes.io/name=external-mongodb-setup`) which:
 
 - Creates the `HealthEventsDatabase` database (MongoDB creates it lazily on first write)
 - Creates the `HealthEvents`, `ResumeTokens`, and `MaintenanceEvents` collections if they don't exist

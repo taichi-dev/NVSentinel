@@ -15,6 +15,8 @@
 suite: external mongodb setup job
 templates:
   - templates/job-external-mongodb-setup.yaml
+  # Rendered too because the Job checksum-annotates it; no test targets it.
+  - templates/configmap-datastore.yaml
 set:
   global.datastore:
     provider: mongodb
@@ -26,6 +28,7 @@ tests:
   # Appending it after the common labels emitted it twice, and a duplicate
   # mapping key makes strict parsers reject the whole release even though Helm itself renders it.
   - it: names the Job distinctly without duplicating the label
+    template: templates/job-external-mongodb-setup.yaml
     asserts:
       - equal:
           path: metadata.labels["app.kubernetes.io/name"]
@@ -35,6 +38,7 @@ tests:
           value: mongodb-init
 
   - it: keeps the common labels alongside the Job-specific name
+    template: templates/job-external-mongodb-setup.yaml
     asserts:
       - equal:
           path: metadata.labels["app.kubernetes.io/instance"]
@@ -52,6 +56,7 @@ tests:
   # the Job is not a hook: a post-install hook (Argo PostSync) waits for the
   # pods to be ready, and the pods wait for the index.
   - it: creates the idempotency index in a plain Job
+    template: templates/job-external-mongodb-setup.yaml
     asserts:
       - matchRegex:
           path: spec.template.spec.containers[0].command[2]
@@ -65,10 +70,25 @@ tests:
       - isNull:
           path: metadata.annotations["helm.sh/hook"]
 
-  # The Job is immutable and no longer a hook, so the hash that makes a
-  # changed pod template a new Job must survive the 63-character name limit:
-  # a long release name is shortened, the hash never is.
+  # Argo CD syncs the Job as a regular resource. Its name carries the TTL and
+  # a hash of its spec, so a changed spec is a new Job rather than a replace,
+  # which Server-Side Diff cannot dry-run on an immutable Job.
+  - it: names the Job by its spec and does not ask Argo CD to replace it
+    template: templates/job-external-mongodb-setup.yaml
+    asserts:
+      - matchRegex:
+          path: metadata.name
+          pattern: ^RELEASE-NAME-external-mongodb-setup-2592000-[0-9a-f]{8}$
+      - isNull:
+          path: metadata.annotations["argocd.argoproj.io/sync-options"]
+      - exists:
+          path: spec.template.metadata.annotations["checksum/datastore-config"]
+
+  # The hash that makes a changed spec a new Job must survive the
+  # 63-character name limit: a long release name is shortened, the TTL and
+  # the hash never are.
   - it: keeps the hash in the name for a long release name
+    template: templates/job-external-mongodb-setup.yaml
     release:
       name: customer-production-gpu-cluster-nvsentinel
     asserts:
